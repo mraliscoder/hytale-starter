@@ -3,7 +3,13 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,10 +17,13 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/crypto/pbkdf2"
 )
 
 const (
@@ -70,8 +79,10 @@ type ProxyConfig struct {
 }
 
 type StartupConfig struct {
+	Jar           string       `json:"jar"`
 	JVMArguments  string       `json:"jvm_arguments"`
 	GameArguments string       `json:"game_arguments"`
+	AutoRestart   *bool        `json:"autorestart"`
 	Proxy         *ProxyConfig `json:"proxy,omitempty"`
 }
 
@@ -90,6 +101,191 @@ var (
 	authData   AuthData
 	authMutex  sync.RWMutex
 )
+
+const (
+	encryptionSalt   = "hytale-starter-auth-v1"
+	pbkdf2Iterations = 100000
+	keyLength        = 32
+)
+
+func getMachineID() (string, error) {
+	switch runtime.GOOS {
+	case "windows":
+		return getWindowsMachineID()
+	case "linux":
+		return getLinuxMachineID()
+	case "darwin":
+		return getMacMachineID()
+	default:
+		return "", fmt.Errorf("unsupported operating system: %s", runtime.GOOS)
+	}
+}
+
+func getWindowsMachineID() (string, error) {
+	// Try registry via PowerShell
+	cmd := exec.Command("powershell", "-NoProfile", "-Command",
+		"(Get-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Cryptography' -Name 'MachineGuid').MachineGuid")
+	output, err := cmd.Output()
+	if err == nil {
+		id := strings.TrimSpace(string(output))
+		if id != "" {
+			return id, nil
+		}
+	}
+
+	// Try Win32_ComputerSystemProduct UUID
+	cmd = exec.Command("powershell", "-NoProfile", "-Command",
+		"(Get-CimInstance -Class Win32_ComputerSystemProduct).UUID")
+	output, err = cmd.Output()
+	if err == nil {
+		id := strings.TrimSpace(string(output))
+		if id != "" && id != "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF" {
+			return id, nil
+		}
+	}
+
+	// Try wmic as fallback
+	cmd = exec.Command("wmic", "csproduct", "get", "UUID")
+	output, err = cmd.Output()
+	if err == nil {
+		lines := strings.Split(string(output), "\n")
+		for _, line := range lines {
+			line = strings.TrimSpace(line)
+			if line != "" && line != "UUID" && line != "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF" {
+				return line, nil
+			}
+		}
+	}
+
+	return "", fmt.Errorf("failed to retrieve Windows machine ID")
+}
+
+func getLinuxMachineID() (string, error) {
+	// Try /etc/machine-id first
+	paths := []string{
+		"/etc/machine-id",
+		"/var/lib/dbus/machine-id",
+		"/sys/class/dmi/id/product_uuid",
+	}
+
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err == nil {
+			id := strings.TrimSpace(string(data))
+			if id != "" {
+				return id, nil
+			}
+		}
+	}
+
+	// Try dmidecode as fallback
+	cmd := exec.Command("dmidecode", "-s", "system-uuid")
+	output, err := cmd.Output()
+	if err == nil {
+		id := strings.TrimSpace(string(output))
+		if id != "" {
+			return id, nil
+		}
+	}
+
+	return "", fmt.Errorf("failed to retrieve Linux machine ID")
+}
+
+func getMacMachineID() (string, error) {
+	// Try ioreg first
+	cmd := exec.Command("/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice")
+	output, err := cmd.Output()
+	if err == nil {
+		lines := strings.Split(string(output), "\n")
+		for _, line := range lines {
+			if strings.Contains(line, "IOPlatformUUID") {
+				parts := strings.Split(line, "=")
+				if len(parts) == 2 {
+					id := strings.TrimSpace(parts[1])
+					id = strings.Trim(id, "\"")
+					if id != "" {
+						return id, nil
+					}
+				}
+			}
+		}
+	}
+
+	// Try system_profiler as fallback
+	cmd = exec.Command("/usr/sbin/system_profiler", "SPHardwareDataType")
+	output, err = cmd.Output()
+	if err == nil {
+		lines := strings.Split(string(output), "\n")
+		for _, line := range lines {
+			if strings.Contains(line, "Hardware UUID") {
+				parts := strings.Split(line, ":")
+				if len(parts) == 2 {
+					id := strings.TrimSpace(parts[1])
+					if id != "" {
+						return id, nil
+					}
+				}
+			}
+		}
+	}
+
+	return "", fmt.Errorf("failed to retrieve macOS machine ID")
+}
+
+func deriveKey(machineID string) []byte {
+	return pbkdf2.Key([]byte(machineID), []byte(encryptionSalt), pbkdf2Iterations, keyLength, sha256.New)
+}
+
+func encrypt(plaintext []byte, key []byte) (string, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", fmt.Errorf("failed to create cipher: %w", err)
+	}
+
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", fmt.Errorf("failed to create GCM: %w", err)
+	}
+
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", fmt.Errorf("failed to generate nonce: %w", err)
+	}
+
+	ciphertext := gcm.Seal(nonce, nonce, plaintext, nil)
+	return base64.StdEncoding.EncodeToString(ciphertext), nil
+}
+
+func decrypt(encryptedBase64 string, key []byte) ([]byte, error) {
+	ciphertext, err := base64.StdEncoding.DecodeString(encryptedBase64)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode base64: %w", err)
+	}
+
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create cipher: %w", err)
+	}
+
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create GCM: %w", err)
+	}
+
+	if len(ciphertext) < gcm.NonceSize() {
+		return nil, fmt.Errorf("ciphertext too short")
+	}
+
+	nonce := ciphertext[:gcm.NonceSize()]
+	ciphertext = ciphertext[gcm.NonceSize():]
+
+	plaintext, err := gcm.Open(nil, nonce, ciphertext, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decrypt: %w", err)
+	}
+
+	return plaintext, nil
+}
 
 func configureHTTPClient(proxyConfig *ProxyConfig) error {
 	transport := &http.Transport{}
@@ -146,6 +342,16 @@ func configureHTTPClient(proxyConfig *ProxyConfig) error {
 }
 
 func main() {
+	// Command-line flags
+	jarFlag := flag.String("jar", "", "Path to the server JAR file")
+	jvmArgsFlag := flag.String("jvm-arguments", "", "JVM arguments")
+	gameArgsFlag := flag.String("game-arguments", "", "Game arguments")
+	autoRestartFlag := flag.String("autorestart", "", "Auto-restart on clean exit (true/false)")
+	proxyURLFlag := flag.String("proxy-url", "", "Proxy URL")
+	proxyUserFlag := flag.String("proxy-username", "", "Proxy username")
+	proxyPassFlag := flag.String("proxy-password", "", "Proxy password")
+	flag.Parse()
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -156,6 +362,39 @@ func main() {
 	if err != nil {
 		fmt.Printf("Failed to load startup.json: %v\n", err)
 		os.Exit(1)
+	}
+
+	// Override config with command-line arguments
+	if *jarFlag != "" {
+		startupConfig.Jar = *jarFlag
+	}
+	if *jvmArgsFlag != "" {
+		startupConfig.JVMArguments = *jvmArgsFlag
+	}
+	if *gameArgsFlag != "" {
+		startupConfig.GameArguments = *gameArgsFlag
+	}
+	if *autoRestartFlag != "" {
+		autoRestart := strings.ToLower(*autoRestartFlag) == "true"
+		startupConfig.AutoRestart = &autoRestart
+	}
+	if *proxyURLFlag != "" {
+		if startupConfig.Proxy == nil {
+			startupConfig.Proxy = &ProxyConfig{}
+		}
+		startupConfig.Proxy.URL = *proxyURLFlag
+	}
+	if *proxyUserFlag != "" {
+		if startupConfig.Proxy == nil {
+			startupConfig.Proxy = &ProxyConfig{}
+		}
+		startupConfig.Proxy.Username = *proxyUserFlag
+	}
+	if *proxyPassFlag != "" {
+		if startupConfig.Proxy == nil {
+			startupConfig.Proxy = &ProxyConfig{}
+		}
+		startupConfig.Proxy.Password = *proxyPassFlag
 	}
 
 	if err := configureHTTPClient(startupConfig.Proxy); err != nil {
@@ -188,8 +427,22 @@ func loadOrCreateAuth() error {
 		return fmt.Errorf("failed to read auth file: %w", err)
 	}
 
-	if err := json.Unmarshal(data, &authData); err != nil {
-		return fmt.Errorf("failed to parse auth file: %w", err)
+	machineID, err := getMachineID()
+	if err != nil {
+		return fmt.Errorf("failed to get machine ID for decryption: %w", err)
+	}
+
+	key := deriveKey(machineID)
+
+	decrypted, err := decrypt(string(data), key)
+	if err != nil {
+		fmt.Println("Failed to decrypt auth file (may be from different machine or corrupted), starting new device auth...")
+		return performDeviceAuth()
+	}
+
+	if err := json.Unmarshal(decrypted, &authData); err != nil {
+		fmt.Println("Failed to parse decrypted auth data, starting new device auth...")
+		return performDeviceAuth()
 	}
 
 	if time.Now().Add(10 * time.Minute).After(authData.ExpiresAt) {
@@ -331,12 +584,24 @@ func refreshToken() error {
 }
 
 func saveAuthData() error {
-	data, err := json.MarshalIndent(authData, "", "  ")
+	machineID, err := getMachineID()
+	if err != nil {
+		return fmt.Errorf("failed to get machine ID for encryption: %w", err)
+	}
+
+	key := deriveKey(machineID)
+
+	data, err := json.Marshal(authData)
 	if err != nil {
 		return fmt.Errorf("failed to marshal auth data: %w", err)
 	}
 
-	if err := os.WriteFile(authFile, data, 0600); err != nil {
+	encrypted, err := encrypt(data, key)
+	if err != nil {
+		return fmt.Errorf("failed to encrypt auth data: %w", err)
+	}
+
+	if err := os.WriteFile(authFile, []byte(encrypted), 0600); err != nil {
 		return fmt.Errorf("failed to write auth file: %w", err)
 	}
 
@@ -417,9 +682,12 @@ func loadStartupConfig() (*StartupConfig, error) {
 	data, err := os.ReadFile(startupFile)
 	if err != nil {
 		if os.IsNotExist(err) {
+			autoRestartDefault := true
 			defaultConfig := &StartupConfig{
+				Jar:           "HytaleServer.jar",
 				JVMArguments:  "",
 				GameArguments: "",
+				AutoRestart:   &autoRestartDefault,
 				Proxy:         nil,
 			}
 			configData, _ := json.MarshalIndent(defaultConfig, "", "  ")
@@ -427,7 +695,6 @@ func loadStartupConfig() (*StartupConfig, error) {
 				return nil, fmt.Errorf("failed to create default startup.json: %w", err)
 			}
 			fmt.Println("Created default startup.json")
-			fmt.Println("Tip: Add proxy config to startup.json or set HTTP_PROXY/HTTPS_PROXY env vars if needed")
 			return defaultConfig, nil
 		}
 		return nil, fmt.Errorf("failed to read startup.json: %w", err)
@@ -545,7 +812,11 @@ func runServerLoop(ctx context.Context, cancel context.CancelFunc, sigChan chan 
 			args = append(args, jvmArgs...)
 		}
 
-		args = append(args, "-jar", "HytaleServer.jar")
+		jarFile := config.Jar
+		if jarFile == "" {
+			jarFile = "HytaleServer.jar"
+		}
+		args = append(args, "-jar", jarFile)
 
 		if config.GameArguments != "" {
 			gameArgs := strings.Fields(config.GameArguments)
@@ -566,7 +837,14 @@ func runServerLoop(ctx context.Context, cancel context.CancelFunc, sigChan chan 
 		cmdMutex.Unlock()
 
 		fmt.Println("Starting Hytale Server...")
-		fmt.Printf("Command: java %s\n", strings.Join(args, " "))
+		displayArgs := make([]string, len(args))
+		copy(displayArgs, args)
+		for i := range displayArgs {
+			if i > 0 && (args[i-1] == "--session-token" || args[i-1] == "--identity-token") {
+				displayArgs[i] = "**********"
+			}
+		}
+		fmt.Printf("Command: java %s\n", strings.Join(displayArgs, " "))
 
 		err = cmd.Start()
 		if err != nil {
@@ -619,6 +897,11 @@ func runServerLoop(ctx context.Context, cancel context.CancelFunc, sigChan chan 
 				fmt.Printf("Server crashed: %v\n", err)
 			} else {
 				fmt.Println("Server stopped")
+				// Check if autorestart is disabled for clean exits
+				if config.AutoRestart != nil && !*config.AutoRestart {
+					fmt.Println("Autorestart is disabled, exiting...")
+					return
+				}
 			}
 
 			fmt.Println("Restarting in 10 seconds...")
